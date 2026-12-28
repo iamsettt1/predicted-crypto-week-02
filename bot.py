@@ -24,6 +24,7 @@ Env:
 """
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -91,10 +92,26 @@ def http_json(method, url, headers=None, body=None, timeout=20):
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
+            try:
+                raw = resp.read().decode("utf-8", "replace")
+            except http.client.IncompleteRead as exc:
+                # Truncated body: use whatever bytes arrived; the JSON
+                # may still parse, and a POST must not be blind-retried.
+                raw = (exc.partial or b"").decode("utf-8", "replace")
+            except (ConnectionResetError,
+                    http.client.RemoteDisconnected):
+                # Connection dropped mid-read: outcome unknown.
+                # Status 0 signals that to the caller (for a POST,
+                # no blind retry; reconcile from positions next tick).
+                return 0, None, ""
             return resp.status, _parse(raw), raw
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", "replace")
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+        except http.client.IncompleteRead as exc2:
+            raw = (exc2.partial or b"").decode("utf-8", "replace")
+        except (ConnectionResetError, http.client.RemoteDisconnected):
+            return 0, None, ""
         return exc.code, _parse(raw), raw
 
 
@@ -276,7 +293,10 @@ class Venue:
         payload = self.get("/v1/positions")
         rows = payload
         if isinstance(payload, dict):
-            rows = payload.get("positions") or payload.get("data") or []
+            # Live venue returns {"as_of": ..., "items": [...]};
+            # keep positions/data as fallbacks for other shapes.
+            rows = (payload.get("items") or payload.get("positions")
+                    or payload.get("data") or [])
         out = {}
         for row in rows or []:
             try:
@@ -300,7 +320,9 @@ class Venue:
             return None
         rows = payload
         if isinstance(payload, dict):
-            rows = payload.get("orders") or payload.get("data") or []
+            # Live venue returns {"items": [...]} for orders too.
+            rows = (payload.get("items") or payload.get("orders")
+                    or payload.get("data") or [])
         symbols = set()
         for row in rows or []:
             if isinstance(row, dict) and row.get("symbol"):
@@ -386,6 +408,12 @@ class Venue:
             return "unknown"
         if status == 429:
             raise RateLimited(f"POST /v1/orders {symbol} -> 429")
+        if status == 0:
+            # Response lost mid-read: order may have filled. Unknown
+            # outcome, no blind retry; next tick reconciles from
+            # positions / open orders.
+            actions.append(f"{symbol}:post-response-lost-unknown")
+            return "unknown"
 
         row = payload.get("order", payload) if isinstance(payload, dict) else {}
         order_status = str(row.get("status", "")).lower()
