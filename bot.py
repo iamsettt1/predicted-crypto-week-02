@@ -444,6 +444,7 @@ def status_line(equity, positions, actions, fills, note=""):
     gross = 0.0
     if equity > 0:
         gross = sum(abs(q * m) for q, m in positions.values()) / equity
+    now = datetime.now(timezone.utc)
     print(json.dumps({
         "equity": round(equity, 2),
         "positions": len(positions),
@@ -451,7 +452,9 @@ def status_line(equity, positions, actions, fills, note=""):
         "actions": actions,
         "fills": fills,
         "note": note,
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "hours_to_final_flatten": round(
+            max(0.0, (FINAL_FLATTEN_AT - now).total_seconds() / 3600), 2),
+        "ts": now.isoformat(),
     }), flush=True)
 
 
