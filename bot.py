@@ -12,6 +12,10 @@ Strategy (cross-sectional mean-reversion / fade on perpetuals):
   * Risk rails: -2% from peak equity flattens + 12h cooldown (brake);
     +1.5% on the UTC day flattens + 12h cooldown (lock); everything is
     flattened before the race deadline reading.
+  * Venue reads are strict: a truncated/unparseable response is an
+    unknown outcome (retried on GET, never an empty book), empty
+    positions contradicting account exposure abort the tick with no
+    orders, and gross drift >0.35 from 1.6 rebalances immediately.
 
 Paper trading only. Stdlib only (urllib). One invocation = one tick;
 run it from cron every few minutes.
@@ -54,6 +58,8 @@ SYMBOLS = {row[0] for row in UNIVERSE}
 INCREMENT = {row[0]: row[2] for row in UNIVERSE}
 
 LEG_WEIGHT = 0.20            # each of 8 legs; gross 1.6
+GROSS_TARGET = 1.6           # 8 legs x LEG_WEIGHT
+GROSS_DEVIATION = 0.35       # rebalance early if gross drifts this far
 SLICE_CAP = 0.22             # max single-order notional / equity
 REBALANCE_SECONDS = 12 * 3600
 COOLDOWN_SECONDS = 12 * 3600
@@ -95,9 +101,16 @@ def http_json(method, url, headers=None, body=None, timeout=20):
             try:
                 raw = resp.read().decode("utf-8", "replace")
             except http.client.IncompleteRead as exc:
-                # Truncated body: use whatever bytes arrived; the JSON
-                # may still parse, and a POST must not be blind-retried.
+                # Truncated body: usable only if the bytes that arrived
+                # still parse as complete JSON. Otherwise the outcome
+                # is unknown (status 0), never a 200 with payload None
+                # that a caller could mistake for an empty book; a POST
+                # must not be blind-retried either way.
                 raw = (exc.partial or b"").decode("utf-8", "replace")
+                payload = _parse(raw)
+                if payload is None:
+                    return 0, None, raw
+                return resp.status, payload, raw
             except (ConnectionResetError,
                     http.client.RemoteDisconnected):
                 # Connection dropped mid-read: outcome unknown.
@@ -110,6 +123,10 @@ def http_json(method, url, headers=None, body=None, timeout=20):
             raw = exc.read().decode("utf-8", "replace")
         except http.client.IncompleteRead as exc2:
             raw = (exc2.partial or b"").decode("utf-8", "replace")
+            payload = _parse(raw)
+            if payload is None:
+                return 0, None, raw
+            return exc.code, payload, raw
         except (ConnectionResetError, http.client.RemoteDisconnected):
             return 0, None, ""
         return exc.code, _parse(raw), raw
@@ -123,21 +140,25 @@ def _parse(raw):
 
 
 def get_json_retry(url, headers=None, timeout=20):
-    """GET with one retry (backoff) on transient 5xx / network errors."""
+    """GET with backoff retries on transient failures: network errors,
+    5xx, status 0 (truncated / lost response) and unparseable bodies
+    (payload None). 429 raises RateLimited immediately, never retried.
+    After the last attempt the final (status, payload, raw) is returned
+    for the caller to reject; network errors raise VenueError."""
     last_exc = None
-    for attempt in range(2):
+    for attempt in range(4):
         try:
             status, payload, raw = http_json("GET", url, headers, timeout=timeout)
         except OSError as exc:
             last_exc = exc
-            if attempt == 0:
-                time.sleep(2)
+            if attempt < 3:
+                time.sleep(2 ** attempt)
                 continue
             raise VenueError(f"GET {url} network error: {exc}") from exc
         if status == 429:
             raise RateLimited(f"GET {url} -> 429")
-        if status >= 500 and attempt == 0:
-            time.sleep(2)
+        if (status == 0 or payload is None or status >= 500) and attempt < 3:
+            time.sleep(2 ** attempt)
             continue
         return status, payload, raw
     raise VenueError(f"GET {url} failed: {last_exc}")
@@ -275,36 +296,93 @@ class Venue:
             raise VenueError(f"GET {path} -> {status}: {raw[:200]}")
         return payload
 
-    def account_equity(self):
+    def account_snapshot(self):
+        """{"equity", "net_market_value", "leverage"} from /v1/account.
+        Exposure fields come from the crypto_perp block (None when the
+        venue does not report them) and feed the false-empty guard.
+        A missing/unparseable payload raises VenueError, never 0."""
         payload = self.get("/v1/account")
-        candidates = [payload]
-        if isinstance(payload, dict):
-            candidates += [payload.get(k) for k in ("account", "data")]
+        if not isinstance(payload, dict):
+            raise VenueError(
+                f"unexpected account payload shape: {payload!r:.200}")
+        candidates = [payload] + [payload.get(k)
+                                  for k in ("account", "data")]
+        equity = net_market_value = leverage = None
         for cand in candidates:
-            if isinstance(cand, dict):
+            if not isinstance(cand, dict):
+                continue
+            if equity is None:
                 for key in ("equity", "total_equity",
                             "account_equity", "balance"):
                     if cand.get(key) is not None:
-                        return float(cand[key])
-        raise VenueError(f"no equity field in account payload: {payload!r:.200}")
+                        try:
+                            equity = float(cand[key])
+                        except (TypeError, ValueError) as exc:
+                            raise VenueError(
+                                f"non-numeric equity {cand[key]!r}") from exc
+                        break
+            perp = cand.get("crypto_perp")
+            if isinstance(perp, dict):
+                # net_market_value only from the crypto_perp block: a
+                # top-level field of that name could mean total account
+                # value and would false-trigger the guard when flat.
+                if net_market_value is None and \
+                        perp.get("net_market_value") is not None:
+                    try:
+                        net_market_value = float(perp["net_market_value"])
+                    except (TypeError, ValueError):
+                        pass
+                if leverage is None and perp.get("leverage") is not None:
+                    try:
+                        leverage = float(perp["leverage"])
+                    except (TypeError, ValueError):
+                        pass
+            if leverage is None and cand.get("leverage") is not None:
+                try:
+                    leverage = float(cand["leverage"])
+                except (TypeError, ValueError):
+                    pass
+        if equity is None:
+            raise VenueError(
+                f"no equity field in account payload: {payload!r:.200}")
+        return {"equity": equity,
+                "net_market_value": net_market_value,
+                "leverage": leverage}
+
+    def account_equity(self):
+        return self.account_snapshot()["equity"]
 
     def positions(self):
-        """{symbol: (signed_qty, mark_price)} for nonzero positions."""
+        """{symbol: (signed_qty, mark_price)} for nonzero positions.
+        An empty book is returned only when the venue explicitly sends
+        an empty items list; a None/unexpected payload raises
+        VenueError so a truncated response can never read as flat."""
         payload = self.get("/v1/positions")
-        rows = payload
-        if isinstance(payload, dict):
+        if isinstance(payload, list):
+            rows = payload
+        elif isinstance(payload, dict):
             # Live venue returns {"as_of": ..., "items": [...]};
             # keep positions/data as fallbacks for other shapes.
-            rows = (payload.get("items") or payload.get("positions")
-                    or payload.get("data") or [])
+            rows = None
+            for key in ("items", "positions", "data"):
+                if key in payload:
+                    rows = payload[key]
+                    break
+            if not isinstance(rows, list):
+                raise VenueError(
+                    f"unexpected positions payload shape: {payload!r:.200}")
+        else:
+            raise VenueError(
+                f"unexpected positions payload shape: {payload!r:.200}")
         out = {}
-        for row in rows or []:
+        for row in rows:
             try:
                 symbol = row["symbol"]
                 qty = float(row.get("qty", row.get("quantity", 0)))
                 mark = float(row.get("mark_price") or row.get("mark") or 0)
-            except (KeyError, TypeError, ValueError, AttributeError):
-                continue
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise VenueError(
+                    f"unexpected position row shape: {row!r:.200}") from exc
             if qty != 0:
                 out[symbol] = (qty, mark)
         return out
@@ -321,10 +399,17 @@ class Venue:
         rows = payload
         if isinstance(payload, dict):
             # Live venue returns {"items": [...]} for orders too.
-            rows = (payload.get("items") or payload.get("orders")
-                    or payload.get("data") or [])
+            rows = None
+            for key in ("items", "orders", "data"):
+                if key in payload:
+                    rows = payload[key]
+                    break
+        if not isinstance(rows, list):
+            # Unparseable/unexpected shape: unverifiable, not "no
+            # open orders" (same false-empty trap as positions()).
+            return None
         symbols = set()
-        for row in rows or []:
+        for row in rows:
             if isinstance(row, dict) and row.get("symbol"):
                 symbols.add(row["symbol"])
         return symbols
@@ -370,6 +455,11 @@ class Venue:
         sliced = qty_abs * price > cap_usd
         if sliced:
             qty_abs = cap_usd / price
+
+        def outcome(name):
+            # A sliced order only partly reaches its target; the
+            # suffix tells the caller not to mark the rebalance done.
+            return f"{name}-sliced" if sliced else name
         qty_dec = Decimal(str(qty_abs)).quantize(
             Decimal(INCREMENT[symbol]), rounding=ROUND_DOWN)
         if qty_dec <= 0:
@@ -405,7 +495,7 @@ class Venue:
                 "POST", self.base + "/v1/orders", self.headers, body)
         except OSError as exc:
             actions.append(f"{symbol}:post-network-error-unknown:{exc}")
-            return "unknown"
+            return outcome("unknown")
         if status == 429:
             raise RateLimited(f"POST /v1/orders {symbol} -> 429")
         if status == 0:
@@ -413,7 +503,7 @@ class Venue:
             # outcome, no blind retry; next tick reconciles from
             # positions / open orders.
             actions.append(f"{symbol}:post-response-lost-unknown")
-            return "unknown"
+            return outcome("unknown")
 
         row = payload.get("order", payload) if isinstance(payload, dict) else {}
         order_status = str(row.get("status", "")).lower()
@@ -434,7 +524,7 @@ class Venue:
                 self.state["cap_factor"][symbol] = new_factor
                 save_state(self.state_path, self.state)
                 actions.append(f"{symbol}:cap_factor->{new_factor}")
-            return "rejected"
+            return outcome("rejected")
 
         order_id = row.get("id") or row.get("order_id")
         final = order_status or "accepted"
@@ -445,15 +535,59 @@ class Venue:
             f"{symbol}:{body['side']} {body['qty']} -> {final}")
         if final == "filled":
             fills.append(symbol)
-            return "filled"
+            return outcome("filled")
         if final == "rejected":
-            return "rejected"
-        return "accepted"
+            return outcome("rejected")
+        if final == "unknown":
+            # Poll never read a status: outcome unknown, so the
+            # caller keeps the rebalance open for the next tick.
+            return outcome("unknown")
+        return outcome("accepted")
 
 
 # --------------------------------------------------------------------------
 # Tick logic
 # --------------------------------------------------------------------------
+
+def gross_weight(positions, equity):
+    if equity <= 0:
+        return 0.0
+    return sum(abs(q * m) for q, m in positions.values()) / equity
+
+
+def false_empty(positions, net_market_value, leverage):
+    """True when positions read empty but the account still reports
+    real crypto_perp exposure: the positions payload cannot be
+    trusted, so the tick must place no orders at all."""
+    if positions:
+        return False
+    if net_market_value is not None and abs(net_market_value) > 500:
+        return True
+    if leverage is not None and abs(leverage) > 0.05:
+        return True
+    return False
+
+
+def rebalance_due(now_epoch, last_rebalance, positions, equity):
+    """Due on the 12h schedule, when flat, or immediately when gross
+    has drifted >0.35 from target (e.g. a stacked book at 2.744), so
+    the next tick corrects exposure instead of waiting out the clock.
+    Brake/lock/cooldown rails still run before this in live_tick."""
+    if not positions:
+        return True
+    if now_epoch - float(last_rebalance or 0) >= REBALANCE_SECONDS:
+        return True
+    return abs(gross_weight(positions, equity) - GROSS_TARGET) \
+        > GROSS_DEVIATION
+
+
+def rebalance_complete(outcomes):
+    """Only unsliced filled/accepted orders finish a rebalance. A
+    sliced, unknown, rejected or skipped leg leaves last_rebalance
+    untouched so the next tick continues the correction (the
+    MIN_DELTA churn guard still filters small deltas)."""
+    return all(o in ("filled", "accepted") for o in outcomes)
+
 
 def flatten_all(venue, positions, equity, actions, fills):
     open_symbols = venue.open_order_symbols()
@@ -469,9 +603,7 @@ def flatten_all(venue, positions, equity, actions, fills):
 
 
 def status_line(equity, positions, actions, fills, note=""):
-    gross = 0.0
-    if equity > 0:
-        gross = sum(abs(q * m) for q, m in positions.values()) / equity
+    gross = gross_weight(positions, equity)
     now = datetime.now(timezone.utc)
     print(json.dumps({
         "equity": round(equity, 2),
@@ -526,11 +658,27 @@ def live_tick():
     today = now.date().isoformat()
     actions, fills = [], []
 
+    equity, positions = 0.0, {}
     try:
-        equity = venue.account_equity()
+        account = venue.account_snapshot()
+        equity = account["equity"]
         positions = venue.positions()
     except RateLimited:
-        status_line(0.0, {}, actions, fills, note="rate-limited")
+        status_line(equity, positions, actions, fills, note="rate-limited")
+        return 0
+    except VenueError:
+        # Unreadable account/positions: no orders this tick, exit
+        # cleanly; the next tick retries the fetch.
+        status_line(equity, positions, actions, fills, note="venue-error")
+        return 0
+
+    # False-empty guard: positions claim flat but the account still
+    # reports real exposure. Trust neither: place no orders (this
+    # also keeps a truncated read from marking the final flatten).
+    if false_empty(positions, account["net_market_value"],
+                   account["leverage"]):
+        status_line(equity, positions, actions, fills,
+                    note="false-empty-guard")
         return 0
 
     # Anchors: UTC day start + peak.
@@ -589,10 +737,10 @@ def live_tick():
             state["peak_equity"] = equity
             save_state(state_path, state)
 
-        # 5) Rebalance when due (12h) or flat.
-        due = (now_epoch - float(state.get("last_rebalance") or 0)
-               >= REBALANCE_SECONDS) or not positions
-        if not due:
+        # 5) Rebalance when due: 12h schedule, flat, or gross drifted
+        # >0.35 from the 1.6 target (correct a stacked book at once).
+        if not rebalance_due(now_epoch, state.get("last_rebalance"),
+                             positions, equity):
             status_line(equity, positions, actions, fills, note="hold")
             return 0
 
@@ -604,7 +752,7 @@ def live_tick():
 
         ranked, targets = targets_from_scores(scores, equity)
         open_symbols = venue.open_order_symbols()
-        attempted = accepted = 0
+        outcomes = []
         for symbol in ranked:
             # Unpriced symbols never reach here: their positions are
             # left untouched by construction.
@@ -617,15 +765,15 @@ def live_tick():
                     continue
             elif abs(delta_usd) < MIN_DELTA_USD:
                 continue
-            attempted += 1
-            outcome = venue.place_delta(
+            outcomes.append(venue.place_delta(
                 symbol, delta_usd / close, close, equity, open_symbols,
                 actions, fills, position_qty=pos_qty,
-                full_close=(targets[symbol] == 0.0))
-            if outcome in ("filled", "accepted"):
-                accepted += 1
+                full_close=(targets[symbol] == 0.0)))
 
-        if accepted > 0 or attempted == 0:
+        # Advance the clock only when every leg reached its target
+        # unsliced; sliced/unknown/rejected/skipped legs keep the
+        # rebalance due so the next tick continues the correction.
+        if rebalance_complete(outcomes):
             state["last_rebalance"] = now_epoch
             save_state(state_path, state)
         status_line(equity, positions, actions, fills, note="rebalance")
@@ -633,6 +781,10 @@ def live_tick():
     except RateLimited:
         save_state(state_path, state)
         status_line(equity, positions, actions, fills, note="rate-limited")
+        return 0
+    except VenueError:
+        save_state(state_path, state)
+        status_line(equity, positions, actions, fills, note="venue-error")
         return 0
 
 

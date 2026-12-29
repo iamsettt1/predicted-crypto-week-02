@@ -25,6 +25,16 @@ Risk rails, checked every tick before any rebalance:
   orders, per-symbol degradation when a price feed fails (that symbol is
   excluded from ranking and its position left untouched), and every race
   order tagged `mf1.<commit8>.<n>` with a persisted, never-reused counter.
+- **Truncated-response guard** — the venue occasionally returns a cut-off
+  body (`IncompleteRead`). An unparseable truncated response is treated as
+  outcome-unknown (status 0, retried with backoff on GETs), never as an
+  empty book: positions count as flat only on an explicit empty items
+  list, and empty positions that contradict the account's reported
+  `crypto_perp` exposure abort the tick with no orders
+  (`false-empty-guard`). If gross exposure drifts more than 0.35 from the
+  1.6 target, the bot rebalances immediately instead of waiting for the
+  12h schedule, and a sliced/unknown order keeps the rebalance due so the
+  next tick continues the correction.
 
 `main.py` is the offline sandbox entrypoint: it copies the bound
 `PREDICTED.json` receipt to `/output/`. `bot.py` is the live bot (Python
